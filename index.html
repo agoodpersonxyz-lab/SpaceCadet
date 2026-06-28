@@ -1,0 +1,1086 @@
+<!DOCTYPE html>
+<html>
+<head><title>Star Defender Knock-Off</title><style>*{margin:0;padding:0}body{background:#000;overflow:hidden}</style></head>
+<body>
+<canvas id="c"></canvas>
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+
+function resize() {
+  canvas.width  = window.innerWidth;
+  canvas.height = window.innerHeight;
+}
+resize();
+window.addEventListener('resize', resize);
+
+const player = { x: canvas.width / 2, y: canvas.height / 2, size: 20, speed: 0.15, weaponLevel: 1,
+  shieldActive: false, freezeTimer: 0, doubleDamageTimer: 0,
+  lives: 5, invincibleTimer: 0, shipForm: 1 };
+const mouse  = { x: player.x, y: player.y };
+
+let shooting    = false;
+let shootCooldown = 0;
+let score = 0;
+let highScore = parseInt(localStorage.getItem('highScore')) || 0;
+const bullets   = [];
+const enemies   = [];
+const particles = [];
+const powerups  = [];
+const enemyBullets = [];
+const secondaryMissiles = [];
+const missileTrails = [];
+const stars     = Array.from({ length: 60 }, () => ({
+  x:     Math.random() * window.innerWidth,
+  y:     Math.random() * window.innerHeight,
+  r:     0.5 + Math.random() * 2,
+  speed: 0.4 + Math.random() * 1.6,
+  alpha: 0.4 + Math.random() * 0.6
+}));
+let frame = 0;
+let gameOver = false;
+let enemySpawnCount = 0;
+let enemyKilledCount = 0;
+let bossActive = false;
+let boss = null;
+let bossDefeated = false;
+
+function spawnWave() {
+  // 5 columns × 2 rows grid, anchored near the top of the screen
+  const cols = 5, rows = 2;
+  const colGap = canvas.width / (cols + 1);
+  const rowGap = 70;
+  const gridTop = 80;
+
+  for (let row = 0; row < rows; row++) {
+    for (let col = 0; col < cols; col++) {
+      const tx = colGap * (col + 1);
+      const ty = gridTop + row * rowGap;
+      enemySpawnCount++;
+      const elite = (enemySpawnCount % 5 === 0);
+      const fromLeft = (col + row) % 2 === 0;
+
+      // After boss defeated, mix in SCOUT and BOMBER types
+      let type = elite ? 'ELITE' : 'NORMAL';
+      let health = elite ? 6 : 2;
+      let speed  = elite ? 1 : 1.5;
+
+      if (bossDefeated) {
+        const roll = Math.random();
+        if (roll < 0.25)       { type = 'SCOUT';  health = 1; speed = 3.5; }
+        else if (roll < 0.45)  { type = 'BOMBER'; health = 3; speed = 0.8; }
+      }
+
+      enemies.push({
+        x:        fromLeft ? -40 : canvas.width + 40,
+        y:        ty,
+        targetX:  tx,
+        targetY:  ty,
+        baseX:    tx,
+        radAngle: 0,
+        speed, health,
+        state:    'ENTERING',
+        elite:    type === 'ELITE',
+        type,
+        alpha:    1,               // used by SCOUT flicker
+        bomberTimer: 0             // used by BOMBER fire cadence
+      });
+    }
+  }
+}
+
+canvas.addEventListener('mousemove', e => {
+  mouse.x = e.clientX;
+  mouse.y = e.clientY;
+});
+canvas.addEventListener('mousedown', () => { shooting = true; });
+canvas.addEventListener('mouseup',   () => { shooting = false; });
+
+function lerp(a, b, t) { return a + (b - a) * t; }
+
+function update() {
+  player.x = lerp(player.x, mouse.x, player.speed);
+  player.y = lerp(player.y, mouse.y, player.speed);
+  player.x = Math.max(player.size, Math.min(canvas.width  - player.size, player.x));
+  player.y = Math.max(player.size, Math.min(canvas.height - player.size, player.y));
+
+  if (shooting) {
+    if (shootCooldown <= 0) {
+      const { x, y, size: s, weaponLevel: lv } = player;
+      const bY = y - s;
+      const spd = 12;
+
+      if (lv % 2 === 0) {
+        // EVEN level — parallel vertical columns spaced symmetrically from center
+        const count = lv;                        // 2, 4, 6, 8, 10 bullets
+        const gap   = s * 0.9;
+        const half  = (count - 1) / 2;
+        for (let i = 0; i < count; i++) {
+          bullets.push({ x: x + (i - half) * gap, y: bY, vx: 0, speed: spd });
+        }
+      } else {
+        // ODD level — fan spread, lv bullets across an arc
+        const count    = lv;                     // 1, 3, 5, 7, 9 bullets
+        const spread   = Math.min(0.6, 0.15 * (count - 1)); // max ~54° half-angle
+        for (let i = 0; i < count; i++) {
+          const t     = count === 1 ? 0 : (i / (count - 1) - 0.5) * 2; // -1 to +1
+          const angle = -Math.PI / 2 + t * spread;     // straight up ± spread
+          bullets.push({
+            x:     x,
+            y:     bY,
+            vx:    Math.cos(angle) * spd,
+            speed: Math.abs(Math.sin(angle) * spd) || spd   // vertical component
+          });
+        }
+      }
+      shootCooldown = 8;
+    }
+  }
+  if (shootCooldown > 0) shootCooldown--;
+
+  for (let i = bullets.length - 1; i >= 0; i--) {
+    bullets[i].x += bullets[i].vx;
+    bullets[i].y -= bullets[i].speed;
+    if (bullets[i].y < -10) bullets.splice(i, 1);
+  }
+
+  // --- Stars ---
+  for (const s of stars) {
+    s.y += s.speed;
+    if (s.y > canvas.height + 2) { s.y = -2; s.x = Math.random() * canvas.width; }
+  }
+
+  // --- Wave spawner ---
+  frame++;
+  if (!bossActive && enemies.length === 0 && frame % 120 === 0) spawnWave();
+
+  // --- Boss trigger ---
+  if (!bossActive && !bossDefeated && enemyKilledCount >= 30) {
+    bossActive = true;
+    enemies.length = 0;        // clear remaining regular enemies
+    boss = {
+      x: canvas.width / 2, y: -80,
+      width: 150, health: 60, maxHealth: 60,
+      speed: 2, direction: 1
+    };
+  }
+
+  // --- Boss update ---
+  if (bossActive && boss) {
+    // Slide into view
+    if (boss.y < 90) boss.y += 1.2;
+
+    // Horizontal patrol, bounce off edges
+    boss.x += boss.speed * boss.direction;
+    if (boss.x + boss.width / 2 >= canvas.width - 10) boss.direction = -1;
+    if (boss.x - boss.width / 2 <= 10)               boss.direction =  1;
+
+    // Radial blast every 60 frames
+    if (frame % 60 === 0) {
+      const blastCount = 12;
+      for (let i = 0; i < blastCount; i++) {
+        const angle = (i / blastCount) * Math.PI * 2;
+        const spd = 4;
+        enemyBullets.push({
+          x: boss.x, y: boss.y,
+          vx: Math.cos(angle) * spd,
+          vy: Math.sin(angle) * spd,
+          radial: true
+        });
+      }
+    }
+
+    // Bullet hits boss
+    outer2: for (let i = bullets.length - 1; i >= 0; i--) {
+      const b = bullets[i];
+      if (Math.abs(b.x - boss.x) < boss.width / 2 && Math.abs(b.y - boss.y) < 50) {
+        bullets.splice(i, 1);
+        boss.health--;
+        if (boss.health <= 0) {
+          spawnExplosion(boss.x, boss.y);
+          spawnExplosion(boss.x - 40, boss.y + 20);
+          spawnExplosion(boss.x + 40, boss.y - 20);
+          boss = null;
+          bossActive = false;
+          bossDefeated = true;
+          enemyKilledCount = 0;   // reset so waves resume normally
+          score += 10;
+          if (score > highScore) { highScore = score; localStorage.setItem('highScore', highScore); }
+        }
+        continue outer2;
+      }
+    }
+
+    // Boss / player collision
+    if (boss && Math.abs(boss.x - player.x) < boss.width / 2 + 10 && Math.abs(boss.y - player.y) < 60) {
+      gameOver = true;
+    }
+  }
+
+  // --- Secondary missiles (every 45 frames while shooting) ---
+  if (shooting && frame % 45 === 0) {
+    const { x, y, size: s } = player;
+    secondaryMissiles.push({ x: x - s * 1.2, y: y + s * 0.7, speed: 14 });
+    secondaryMissiles.push({ x: x + s * 1.2, y: y + s * 0.7, speed: 14 });
+  }
+  for (let i = secondaryMissiles.length - 1; i >= 0; i--) {
+    const m = secondaryMissiles[i];
+    m.y -= m.speed;
+    // push exhaust trail puff at the missile's tail
+    missileTrails.push({ x: m.x + (Math.random() - 0.5) * 3, y: m.y + 10, alpha: 1.0, decay: 0.1 });
+    if (m.y < -20) { secondaryMissiles.splice(i, 1); continue; }
+    for (let j = enemies.length - 1; j >= 0; j--) {
+      const e = enemies[j];
+      if (Math.abs(m.x - e.x) < (e.elite ? 40 : 20) && Math.abs(m.y - e.y) < (e.elite ? 40 : 20)) {
+        spawnExplosion(e.x, e.y);
+        if (Math.random() < 0.15) powerups.push({ x: e.x, y: e.y, speed: 3 });
+        enemies.splice(j, 1);
+        score++;
+        enemyKilledCount++;
+        if (score > highScore) { highScore = score; localStorage.setItem('highScore', highScore); }
+        secondaryMissiles.splice(i, 1);
+        break;
+      }
+    }
+  }
+
+  // --- Enemy movement (state machine) ---
+  const anyDiving = enemies.some(e => e.state === 'DIVING');
+  if (!anyDiving && frame % 90 === 0) {
+    const candidates = enemies.filter(e => e.state === 'STATIONARY' && e.type !== 'BOMBER');
+    if (candidates.length > 0) {
+      const pick = candidates[Math.floor(Math.random() * candidates.length)];
+      pick.state = 'DIVING';
+      pick.diveTargetX = player.x;
+    }
+  }
+
+  for (let i = enemies.length - 1; i >= 0; i--) {
+    const e = enemies[i];
+    if (player.freezeTimer > 0 && e.state !== 'ENTERING') continue;
+
+    if (e.state === 'ENTERING') {
+      const lerpRate = e.type === 'SCOUT' ? 0.1 : 0.06;
+      e.x = lerp(e.x, e.targetX, lerpRate);
+      e.y = lerp(e.y, e.targetY, lerpRate);
+      if (Math.abs(e.x - e.targetX) < 1.5 && Math.abs(e.y - e.targetY) < 1.5) {
+        e.x = e.targetX; e.y = e.targetY;
+        // Scouts skip STATIONARY — immediately dive along the edge
+        e.state = e.type === 'SCOUT' ? 'DIVING' : 'STATIONARY';
+      }
+
+    } else if (e.state === 'STATIONARY') {
+      if (e.type === 'BOMBER') {
+        // Bombers stay put and fire a tracking shot every 120 frames
+        e.bomberTimer++;
+        if (e.bomberTimer % 120 === 0) {
+          enemyBullets.push({
+            x: e.x, y: e.y + 14,
+            vx: 0, vy: 4,
+            trackX: player.x,   // target player x at time of fire
+            bomber: true
+          });
+        }
+      } else {
+        e.radAngle += 0.03;
+        e.x = e.targetX + Math.sin(e.radAngle) * 8;
+        if (Math.random() < 0.005) { e.state = 'DIVING'; e.diveTargetX = player.x; }
+        if (Math.random() < 0.004) enemyBullets.push({ x: e.x, y: e.y + 14 });
+      }
+
+    } else if (e.state === 'DIVING') {
+      if (e.type === 'SCOUT') {
+        // Curve toward nearest screen edge, sweep down fast
+        e.radAngle += 0.06;
+        const edgeX = e.targetX < canvas.width / 2 ? 40 : canvas.width - 40;
+        e.x = lerp(e.x, edgeX, 0.025) + Math.sin(e.radAngle * 0.8) * 10;
+        e.y += e.speed;
+        e.alpha = 0.3 + (Math.sin(frame * 0.35) * 0.5 + 0.5) * 0.7;
+        if (Math.random() < 0.007) enemyBullets.push({ x: e.x, y: e.y + 10 });
+        if (e.y > canvas.height + 40) {
+          e.x = e.targetX; e.y = -50; e.radAngle = 0; e.alpha = 1; e.state = 'ENTERING';
+        }
+      } else {
+        e.radAngle += 0.05;
+        e.x = e.baseX + Math.sin(e.radAngle) * 60;
+        e.y += 2.5;
+        if (Math.random() < 0.01) enemyBullets.push({ x: e.x, y: e.y + 14 });
+        if (e.y > canvas.height + 40) {
+          e.x = e.targetX; e.y = -50; e.radAngle = 0; e.state = 'ENTERING';
+        }
+      }
+    }
+  }
+
+  // --- Enemy bullets ---
+  for (let i = enemyBullets.length - 1; i >= 0; i--) {
+    const eb = enemyBullets[i];
+    if (eb.radial) {
+      eb.x += eb.vx;
+      eb.y += eb.vy;
+    } else if (eb.bomber) {
+      // Slowly drift x toward the player position locked at fire time
+      eb.x = lerp(eb.x, eb.trackX, 0.02);
+      eb.y += eb.vy;
+    } else {
+      eb.y += 5;
+    }
+    if (eb.y > canvas.height + 10 || eb.y < -10 || eb.x < -10 || eb.x > canvas.width + 10) {
+      enemyBullets.splice(i, 1); continue;
+    }
+    const hitR = eb.bomber ? 14 : 20;
+    if (Math.abs(eb.x - player.x) < hitR && Math.abs(eb.y - player.y) < hitR) {
+      if (player.shieldActive)             { player.shieldActive = false; enemyBullets.splice(i, 1); }
+      else if (player.invincibleTimer > 0) { /* ignore */ }
+      else { player.lives--; player.invincibleTimer = 90; if (player.lives <= 0) gameOver = true; }
+    }
+  }
+
+  // --- Particles ---
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx;
+    p.y += p.vy;
+    p.alpha -= p.decay;
+    if (p.alpha <= 0) particles.splice(i, 1);
+  }
+
+  // --- Missile trails ---
+  for (let i = missileTrails.length - 1; i >= 0; i--) {
+    missileTrails[i].alpha -= missileTrails[i].decay;
+    if (missileTrails[i].alpha <= 0) missileTrails.splice(i, 1);
+  }
+
+  // --- Bullet / enemy collision ---
+  outer: for (let i = bullets.length - 1; i >= 0; i--) {
+    const b = bullets[i];
+    for (let j = enemies.length - 1; j >= 0; j--) {
+      const e = enemies[j];
+      const hitR = e.elite ? 44 : 22;
+      if (Math.abs(b.x - e.x) < hitR && Math.abs(b.y - e.y) < hitR) {
+        bullets.splice(i, 1);         // remove bullet
+        e.health -= player.doubleDamageTimer > 0 ? 2 : 1;
+        if (e.health <= 0) {
+          spawnExplosion(e.x, e.y);
+          // Random power-up drop (30% chance, one of three types)
+          if (Math.random() < 0.3) {
+            const roll = Math.random();
+            const kind = roll < 0.2 ? 'SHIELD' : roll < 0.4 ? 'FREEZE' : roll < 0.6 ? 'FIRE' : roll < 0.8 ? 'STAR' : 'DIAMOND';
+            powerups.push({ x: e.x, y: e.y, speed: 3, kind });
+          }
+          enemies.splice(j, 1);
+          score++;
+          enemyKilledCount++;
+          if (score > highScore) { highScore = score; localStorage.setItem('highScore', highScore); }
+        }
+        continue outer;               // bullet gone, skip to next bullet
+      }
+    }
+  }
+
+  // --- Power-up timers ---
+  if (player.freezeTimer > 0)       player.freezeTimer--;
+  if (player.doubleDamageTimer > 0) player.doubleDamageTimer--;
+  if (player.invincibleTimer > 0)   player.invincibleTimer--;
+
+  // --- Powerup movement & pickup ---
+  for (let i = powerups.length - 1; i >= 0; i--) {
+    const pu = powerups[i];
+    pu.y += pu.speed;
+    if (pu.y > canvas.height + 20) { powerups.splice(i, 1); continue; }
+    if (Math.abs(pu.x - player.x) < 28 && Math.abs(pu.y - player.y) < 28) {
+      if      (pu.kind === 'SHIELD') { player.shieldActive = true; }
+      else if (pu.kind === 'FREEZE') { player.freezeTimer = 180; }
+      else if (pu.kind === 'FIRE')   { player.doubleDamageTimer = 300; }
+      else if (pu.kind === 'STAR')    { player.invincibleTimer = 300; }
+      else if (pu.kind === 'DIAMOND') { player.shipForm = 2; }
+      else { if (player.weaponLevel < 10) player.weaponLevel++; }
+      powerups.splice(i, 1);
+    }
+  }
+
+  // --- Enemy / player collision ---
+  for (const e of enemies) {
+    if (Math.abs(e.x - player.x) < (e.elite ? 50 : 28) && Math.abs(e.y - player.y) < (e.elite ? 50 : 28)) {
+      if (player.shieldActive)             { player.shieldActive = false; }
+      else if (player.invincibleTimer > 0) { /* ignore */ }
+      else { player.lives--; player.invincibleTimer = 90; if (player.lives <= 0) gameOver = true; }
+    }
+  }
+}
+
+function drawPlayer() {
+  const { x, y, size: s, shipForm } = player;
+  ctx.save();
+  ctx.translate(x, y);
+
+  if (shipForm === 2) {
+    // ── FORM 2: Heavy Dreadnought ──────────────────────────────────────
+    const w = s * 1.6;
+
+    // Dual thruster flames
+    const flicker = 0.7 + Math.random() * 0.3;
+    const fh = s * 1.4 * flicker;
+    ctx.shadowColor = '#aa44ff'; ctx.shadowBlur = 18;
+    for (const ox of [-w * 0.55, w * 0.55]) {
+      const fg = ctx.createLinearGradient(ox, s * 0.7, ox, s * 0.7 + fh);
+      fg.addColorStop(0, '#cc88ff'); fg.addColorStop(1, 'rgba(100,0,200,0)');
+      ctx.fillStyle = fg;
+      ctx.beginPath();
+      ctx.moveTo(ox - s * 0.25, s * 0.7);
+      ctx.lineTo(ox, s * 0.7 + fh);
+      ctx.lineTo(ox + s * 0.25, s * 0.7);
+      ctx.closePath(); ctx.fill();
+    }
+    ctx.shadowBlur = 0;
+
+    // Main split-hull body
+    const hg = ctx.createLinearGradient(-w, -s, w, s);
+    hg.addColorStop(0, '#666'); hg.addColorStop(0.5, '#333'); hg.addColorStop(1, '#111');
+    ctx.fillStyle = hg;
+    ctx.beginPath();
+    ctx.moveTo(0, -s * 1.1);           // nose
+    ctx.lineTo(w * 0.35, -s * 0.3);
+    ctx.lineTo(w * 0.35,  s * 0.7);
+    ctx.lineTo(w * 0.15,  s * 0.5);
+    ctx.lineTo(0,          s * 0.7);
+    ctx.lineTo(-w * 0.15,  s * 0.5);
+    ctx.lineTo(-w * 0.35,  s * 0.7);
+    ctx.lineTo(-w * 0.35, -s * 0.3);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = '#aa44ff'; ctx.lineWidth = 2; ctx.shadowColor = '#aa44ff'; ctx.shadowBlur = 10;
+    ctx.stroke(); ctx.shadowBlur = 0;
+
+    // Neon-purple armor spikes on outer wings
+    ctx.fillStyle = '#cc44ff'; ctx.strokeStyle = '#ff88ff'; ctx.lineWidth = 1;
+    for (const [ox, dir] of [[-w * 0.35, -1], [w * 0.35, 1]]) {
+      ctx.shadowColor = '#cc44ff'; ctx.shadowBlur = 8;
+      ctx.beginPath();
+      ctx.moveTo(ox, -s * 0.1);
+      ctx.lineTo(ox + dir * s * 0.9, -s * 0.5);
+      ctx.lineTo(ox + dir * s * 0.6, s * 0.2);
+      ctx.closePath(); ctx.fill(); ctx.stroke();
+    }
+    ctx.shadowBlur = 0;
+
+  } else {
+    // ── FORM 1: Original neon-blue wing ship ──────────────────────────
+    const flicker = 0.7 + Math.random() * 0.3;
+    const flameH = s * 1.2 * flicker;
+    ctx.shadowBlur = 15; ctx.shadowColor = 'orange';
+    ctx.beginPath();
+    ctx.moveTo(-s * 0.3, s * 0.6); ctx.lineTo(0, s * 0.6 + flameH); ctx.lineTo(s * 0.3, s * 0.6);
+    ctx.closePath();
+    const fg = ctx.createLinearGradient(0, s * 0.6, 0, s * 0.6 + flameH);
+    fg.addColorStop(0, 'yellow'); fg.addColorStop(1, 'rgba(255,80,0,0)');
+    ctx.fillStyle = fg; ctx.fill(); ctx.shadowBlur = 0;
+
+    const hg = ctx.createLinearGradient(-s * 0.5, -s, s * 0.5, s);
+    hg.addColorStop(0, '#888'); hg.addColorStop(0.4, '#333'); hg.addColorStop(1, '#111');
+    ctx.beginPath();
+    ctx.moveTo(0, -s); ctx.lineTo(s * 0.5, s * 0.6); ctx.lineTo(0, s * 0.3); ctx.lineTo(-s * 0.5, s * 0.6);
+    ctx.closePath(); ctx.fillStyle = hg; ctx.fill();
+    ctx.strokeStyle = '#00cfff'; ctx.lineWidth = 1.5; ctx.stroke();
+
+    for (const [mx, w1, w2, w3] of [[-s*0.4, -s*1.2, -s*0.5, s*0.1], [s*0.4, s*1.2, s*0.5, s*0.1]]) {
+      ctx.beginPath();
+      ctx.moveTo(mx, w3); ctx.lineTo(w1, s * 0.7); ctx.lineTo(w2, s * 0.6);
+      ctx.closePath(); ctx.fillStyle = '#222'; ctx.fill();
+      ctx.strokeStyle = '#00cfff'; ctx.lineWidth = 1.5; ctx.stroke();
+    }
+  }
+
+  ctx.restore();
+}
+
+function drawEnemies() {
+  for (const e of enemies) {
+    ctx.save();
+    ctx.translate(e.x, e.y);
+    ctx.globalAlpha = e.alpha !== undefined ? e.alpha : 1;
+
+    if (e.type === 'SCOUT') {
+      // Sleek neon-yellow triangular arrow
+      ctx.shadowColor = '#ffee00';
+      ctx.shadowBlur = 12;
+      ctx.fillStyle = '#ffee00';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(0, -16);       // nose
+      ctx.lineTo(13, 10);
+      ctx.lineTo(5, 4);
+      ctx.lineTo(5, 14);
+      ctx.lineTo(-5, 14);
+      ctx.lineTo(-5, 4);
+      ctx.lineTo(-13, 10);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+    } else if (e.type === 'BOMBER') {
+      // Bulky orange octagon
+      ctx.shadowColor = '#ff8800';
+      ctx.shadowBlur = 14;
+      ctx.fillStyle = '#cc4400';
+      ctx.strokeStyle = '#ffaa00';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      const r = 18, sides = 8;
+      for (let k = 0; k < sides; k++) {
+        const ang = (k / sides) * Math.PI * 2 - Math.PI / 8;
+        k === 0 ? ctx.moveTo(Math.cos(ang) * r, Math.sin(ang) * r)
+                : ctx.lineTo(Math.cos(ang) * r, Math.sin(ang) * r);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      // Armour rivets
+      ctx.fillStyle = '#ffaa00';
+      ctx.shadowBlur = 0;
+      for (let k = 0; k < sides; k++) {
+        const ang = (k / sides) * Math.PI * 2 - Math.PI / 8;
+        ctx.beginPath();
+        ctx.arc(Math.cos(ang) * r * 0.75, Math.sin(ang) * r * 0.75, 2.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      // Health bar for bomber (3 hp)
+      ctx.globalAlpha = 1;
+      const maxHp = 3;
+      if (e.health < maxHp) {
+        ctx.fillStyle = '#333';  ctx.fillRect(-20, -28, 40, 5);
+        ctx.fillStyle = '#ff8800'; ctx.fillRect(-20, -28, 40 * (e.health / maxHp), 5);
+      }
+
+    } else {
+      // Normal / Elite — existing mandible+core rendering
+      const sc = e.elite ? 2 : 1;
+      ctx.scale(sc, sc);
+
+      ctx.shadowColor = e.elite ? '#ff4444' : '#39ff14';
+      ctx.shadowBlur = 10;
+      ctx.strokeStyle = e.elite ? '#ff4444' : '#39ff14';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(-6, 0);  ctx.lineTo(-18, -8); ctx.lineTo(-22, 4);
+      ctx.lineTo(-14, 10); ctx.lineTo(-20, 18); ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(6, 0);   ctx.lineTo(18, -8);  ctx.lineTo(22, 4);
+      ctx.lineTo(14, 10);  ctx.lineTo(20, 18);  ctx.stroke();
+      ctx.shadowBlur = 0;
+
+      const coreGrad = ctx.createRadialGradient(0, 0, 2, 0, 0, 12);
+      if (e.elite) {
+        coreGrad.addColorStop(0, '#ff9090'); coreGrad.addColorStop(0.5, '#cc0000'); coreGrad.addColorStop(1, '#440000');
+      } else {
+        coreGrad.addColorStop(0, '#df80ff'); coreGrad.addColorStop(0.5, '#8800cc'); coreGrad.addColorStop(1, '#2d0044');
+      }
+      ctx.beginPath(); ctx.arc(0, 0, 12, 0, Math.PI * 2);
+      ctx.fillStyle = coreGrad; ctx.fill();
+      ctx.strokeStyle = e.elite ? '#ff2020' : '#bf40ff';
+      ctx.lineWidth = 1.5; ctx.shadowColor = e.elite ? '#ff2020' : '#bf40ff';
+      ctx.shadowBlur = 8; ctx.stroke(); ctx.shadowBlur = 0;
+    }
+
+    ctx.restore();
+
+    // Elite health bar (drawn in world space, unscaled)
+    if (e.type === 'ELITE' && e.health < 6) {
+      const bw = 40, bh = 6;
+      ctx.fillStyle = '#333333'; ctx.fillRect(e.x - bw/2, e.y - 36, bw, bh);
+      ctx.fillStyle = '#00ff44'; ctx.fillRect(e.x - bw/2, e.y - 36, bw * (e.health / 6), bh);
+    }
+  }
+
+  // --- Enemy bullet visuals (bomber shots drawn orange, others lime) ---
+  for (const eb of enemyBullets) {
+    if (eb.bomber) {
+      ctx.save();
+      ctx.shadowColor = '#ff8800'; ctx.shadowBlur = 12;
+      ctx.fillStyle = '#ff6600';
+      ctx.beginPath(); ctx.arc(eb.x, eb.y, 9, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#ffcc00';
+      ctx.beginPath(); ctx.arc(eb.x, eb.y, 4, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+    }
+  }
+}
+
+function drawBoss() {
+  const { x, y, width: w } = boss;
+  const s = w / 3;   // unit scale — boss is effectively 3x a normal enemy unit
+
+  ctx.save();
+  ctx.translate(x, y);
+
+  // --- Main hull (metallic grey, sharp jagged chassis) ---
+  const hullGrad = ctx.createLinearGradient(-w / 2, -s * 1.8, w / 2, s * 1.6);
+  hullGrad.addColorStop(0,   '#555555');
+  hullGrad.addColorStop(0.3, '#3a3a3a');
+  hullGrad.addColorStop(0.7, '#222222');
+  hullGrad.addColorStop(1,   '#111111');
+  ctx.shadowColor = 'red';
+  ctx.shadowBlur = 22;
+  ctx.fillStyle = hullGrad;
+  ctx.beginPath();
+  ctx.moveTo(0,          -s * 1.8);    // nose spike
+  ctx.lineTo(s * 0.5,    -s * 1.2);
+  ctx.lineTo(s * 1.4,    -s * 0.9);   // inner wing root
+  ctx.lineTo(s * 2.2,    -s * 1.4);   // outer wing tip (up)
+  ctx.lineTo(s * 2.5,    -s * 0.4);
+  ctx.lineTo(s * 2.0,     s * 0.2);   // wing trailing edge
+  ctx.lineTo(s * 1.5,     s * 0.5);
+  ctx.lineTo(s * 1.6,     s * 1.4);   // rear starboard jag
+  ctx.lineTo(s * 0.7,     s * 1.0);
+  ctx.lineTo(s * 0.3,     s * 1.6);   // rear exhaust fin
+  ctx.lineTo(0,            s * 1.2);
+  ctx.lineTo(-s * 0.3,    s * 1.6);
+  ctx.lineTo(-s * 0.7,    s * 1.0);
+  ctx.lineTo(-s * 1.6,    s * 1.4);
+  ctx.lineTo(-s * 1.5,    s * 0.5);
+  ctx.lineTo(-s * 2.0,    s * 0.2);
+  ctx.lineTo(-s * 2.5,   -s * 0.4);
+  ctx.lineTo(-s * 2.2,   -s * 1.4);
+  ctx.lineTo(-s * 1.4,   -s * 0.9);
+  ctx.lineTo(-s * 0.5,   -s * 1.2);
+  ctx.closePath();
+  ctx.fill();
+  // Metallic grey stroke outline
+  ctx.strokeStyle = '#888888';
+  ctx.lineWidth = 2;
+  ctx.shadowBlur = 0;
+  ctx.stroke();
+
+  // --- Secondary inner wing detail lines ---
+  ctx.strokeStyle = '#555';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(s * 0.5, -s * 1.2);  ctx.lineTo(s * 1.4, s * 0.5);  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(-s * 0.5, -s * 1.2); ctx.lineTo(-s * 1.4, s * 0.5); ctx.stroke();
+
+  // --- Three glowing red engine eyes ---
+  const eyes = [-s * 0.55, 0, s * 0.55];
+  for (const ex of eyes) {
+    const pulse = 0.6 + Math.sin(frame * 0.12) * 0.4;
+    ctx.shadowColor = 'red';
+    ctx.shadowBlur = 14 * pulse;
+    const eyeG = ctx.createRadialGradient(ex, s * 0.5, 1, ex, s * 0.5, 9);
+    eyeG.addColorStop(0,   '#ffffff');
+    eyeG.addColorStop(0.35,'#ff2200');
+    eyeG.addColorStop(1,   'rgba(160,0,0,0)');
+    ctx.fillStyle = eyeG;
+    ctx.beginPath();
+    ctx.arc(ex, s * 0.5, 8, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.shadowBlur = 0;
+  ctx.restore();
+
+  // --- Boss health bar — top center, 70% canvas width ---
+  const bw = canvas.width * 0.7;
+  const bx = (canvas.width - bw) / 2;
+  const by = 14;
+  const bh = 16;
+  const ratio = Math.max(0, boss.health / boss.maxHealth);
+
+  // Silver border frame
+  ctx.strokeStyle = '#cccccc';
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(bx - 1, by - 1, bw + 2, bh + 2);
+
+  // Dark background track
+  ctx.fillStyle = '#1a0000';
+  ctx.fillRect(bx, by, bw, bh);
+
+  // Bright red gradient fill
+  const barGrad = ctx.createLinearGradient(bx, 0, bx + bw * ratio, 0);
+  barGrad.addColorStop(0,   '#ff0000');
+  barGrad.addColorStop(0.45,'#ff4400');
+  barGrad.addColorStop(1,   '#ff0000');
+  ctx.fillStyle = barGrad;
+  ctx.fillRect(bx, by, bw * ratio, bh);
+
+  // Label
+  ctx.save();
+  ctx.font = 'bold 11px "Courier New", monospace';
+  ctx.fillStyle = '#ffffff';
+  ctx.shadowColor = 'red';
+  ctx.shadowBlur = 6;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('⚠ FLAGSHIP NEMESIS', canvas.width / 2, by + bh / 2);
+  ctx.restore();
+}
+
+function draw() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  // --- Nebula background ---
+  const cx = canvas.width / 2, cy = canvas.height / 2;
+  const nebula = ctx.createRadialGradient(cx, cy, 0, cx, cy, Math.max(canvas.width, canvas.height) * 0.7);
+  nebula.addColorStop(0,   'rgba(30, 0, 60, 0.55)');
+  nebula.addColorStop(0.4, 'rgba(10, 0, 40, 0.35)');
+  nebula.addColorStop(0.75,'rgba(0, 5, 30, 0.2)');
+  nebula.addColorStop(1,   'rgba(0, 0, 0, 0)');
+  ctx.fillStyle = nebula;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  // --- Stars ---
+  for (const s of stars) {
+    ctx.globalAlpha = s.alpha;
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // --- Bullets ---
+  ctx.shadowColor = 'red';
+  ctx.shadowBlur = 8;
+  for (const b of bullets) {
+    // Neon red outer spear
+    ctx.fillStyle = 'red';
+    ctx.fillRect(b.x - 3, b.y - 14, 6, 18);
+    // Bright white inner core
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = 'white';
+    ctx.fillRect(b.x - 1, b.y - 13, 2, 16);
+    ctx.shadowBlur = 8;
+  }
+  ctx.shadowBlur = 0;
+
+  // --- Missile trails ---
+  for (const t of missileTrails) {
+    ctx.save();
+    ctx.globalAlpha = t.alpha;
+    ctx.fillStyle = '#ffaa00';
+    ctx.beginPath();
+    ctx.arc(t.x, t.y, 4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // --- Secondary missiles ---
+  for (const m of secondaryMissiles) {
+    ctx.save();
+    ctx.translate(m.x, m.y);
+    // Grey body
+    ctx.fillStyle = '#aaaaaa';
+    ctx.fillRect(-3, -2, 6, 14);
+    // Red pointed tip
+    ctx.fillStyle = '#ff2020';
+    ctx.beginPath();
+    ctx.moveTo(-3, -2);
+    ctx.lineTo(0, -10);
+    ctx.lineTo(3, -2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  drawEnemies();
+  if (bossActive && boss) drawBoss();
+  drawPlayer();
+
+  // --- Enemy bullets (non-bomber: lime orbs) ---
+  ctx.shadowColor = 'lime';
+  ctx.shadowBlur = 8;
+  ctx.fillStyle = 'lime';
+  for (const eb of enemyBullets) {
+    if (eb.bomber) continue;   // bomber shots drawn in drawEnemies
+    ctx.beginPath();
+    ctx.arc(eb.x, eb.y, 5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.shadowBlur = 0;
+
+  // --- Powerups ---
+  for (const pu of powerups) {
+    ctx.save();
+    const colors = { SHIELD: '#4488ff', FREEZE: '#00ffee', FIRE: '#ff8800', STAR: '#ffffff', DIAMOND: '#cc44ff' };
+    const glows  = { SHIELD: '#0044ff', FREEZE: '#00cccc', FIRE: '#ff4400', STAR: '#aaaaff', DIAMOND: '#8800cc' };
+    ctx.shadowColor = glows[pu.kind] || 'yellow';
+    ctx.shadowBlur = 14;
+    ctx.strokeStyle = colors[pu.kind] || '#ffe000';
+    ctx.fillStyle = (colors[pu.kind] || '#ffdd00') + '44';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(pu.x,       pu.y - 11);
+    ctx.lineTo(pu.x + 11,  pu.y + 8);
+    ctx.lineTo(pu.x - 11,  pu.y + 8);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // --- Active power-up effects ---
+  // Shield ring around player
+  if (player.shieldActive) {
+    ctx.save();
+    ctx.shadowColor = '#4488ff';
+    ctx.shadowBlur = 18;
+    ctx.strokeStyle = '#88bbff';
+    ctx.lineWidth = 3;
+    ctx.globalAlpha = 0.85;
+    ctx.beginPath();
+    ctx.arc(player.x, player.y, player.size * 1.8, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+  // Freeze tint overlay on enemies (cyan screen flash)
+  if (player.freezeTimer > 0) {
+    ctx.save();
+    ctx.globalAlpha = Math.min(0.18, player.freezeTimer / 180 * 0.18);
+    ctx.fillStyle = '#00eeff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.restore();
+  }
+  // Double-damage fire aura on player
+  if (player.doubleDamageTimer > 0) {
+    const pulse = 0.5 + Math.sin(frame * 0.25) * 0.5;
+    ctx.save();
+    ctx.shadowColor = '#ff6600';
+    ctx.shadowBlur = 20 * pulse;
+    ctx.strokeStyle = `rgba(255,120,0,${0.6 * pulse})`;
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(player.x, player.y, player.size * 2.2, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Invincibility flashing white energy ring
+  if (player.invincibleTimer > 0 && Math.floor(frame / 4) % 2 === 0) {
+    ctx.save();
+    ctx.shadowColor = '#ffffff';
+    ctx.shadowBlur = 20;
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2.5;
+    ctx.globalAlpha = 0.85;
+    ctx.beginPath();
+    ctx.arc(player.x, player.y, player.size * 2.4, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // --- Particles ---
+  for (const p of particles) {
+    ctx.save();
+    ctx.globalAlpha = p.alpha;
+    ctx.shadowColor = p.color;
+    ctx.shadowBlur = 8;
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+  // --- HUD ---
+  ctx.save();
+  ctx.font = 'bold 16px "Courier New", monospace';
+  ctx.shadowColor = '#00aaff';
+  ctx.shadowBlur = 8;
+  ctx.fillStyle = '#ffffff';
+  ctx.textBaseline = 'top';
+  ctx.fillText(`SCORE: ${score}`, 20, 14);
+  const hsText = `HIGH SCORE: ${highScore}`;
+  ctx.fillText(hsText, canvas.width / 2 - ctx.measureText(hsText).width / 2, 14);
+  ctx.fillText(`WEAPON LVL: ${player.weaponLevel}`, canvas.width - ctx.measureText(`WEAPON LVL: ${player.weaponLevel}`).width - 20, 14);
+
+  // Lives — small ▲ ship icons along the bottom-left
+  ctx.shadowColor = '#ffffff';
+  ctx.shadowBlur = 6;
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 14px "Courier New", monospace';
+  ctx.textBaseline = 'bottom';
+  for (let i = 0; i < player.lives; i++) {
+    ctx.fillText('▲', 20 + i * 22, canvas.height - 14);
+  }
+  ctx.restore();
+
+}
+
+function spawnExplosion(x, y) {
+  const colors = ['#ffdd00', '#ff9900', '#ff5500', '#ffffff'];
+  for (let i = 0; i < 10; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const speed = 1.5 + Math.random() * 3.5;
+    particles.push({
+      x, y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed,
+      radius: 2 + Math.random() * 3,
+      alpha: 1,
+      decay: 0.03 + Math.random() * 0.03,
+      color: colors[Math.floor(Math.random() * colors.length)]
+    });
+  }
+}
+
+// ─── Game State ──────────────────────────────────────────────────────────────
+// States: 'MENU' | 'PLAYING' | 'GAMEOVER'
+let gameState = 'MENU';
+
+function resetGame() {
+  score = 0;
+  gameOver = false;
+  player.x = canvas.width / 2;
+  player.y = canvas.height / 2;
+  player.weaponLevel = 1;
+  player.shieldActive = false;
+  player.freezeTimer = 0;
+  player.doubleDamageTimer = 0;
+  player.lives = 5;
+  player.invincibleTimer = 0;
+  player.shipForm = 1;
+  bullets.length = 0;
+  enemies.length = 0;
+  particles.length = 0;
+  powerups.length = 0;
+  enemyBullets.length = 0;
+  secondaryMissiles.length = 0;
+  missileTrails.length = 0;
+  frame = 0;
+  enemySpawnCount = 0;
+  enemyKilledCount = 0;
+  bossActive = false;
+  boss = null;
+  bossDefeated = false;
+  shooting = false;
+}
+
+function drawMenu() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  // Nebula + stars as backdrop
+  const cx = canvas.width / 2, cy = canvas.height / 2;
+  const nebula = ctx.createRadialGradient(cx, cy, 0, cx, cy, Math.max(canvas.width, canvas.height) * 0.7);
+  nebula.addColorStop(0,   'rgba(30,0,60,0.8)');
+  nebula.addColorStop(0.5, 'rgba(10,0,40,0.6)');
+  nebula.addColorStop(1,   'rgba(0,0,0,1)');
+  ctx.fillStyle = nebula;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  for (const s of stars) {
+    ctx.globalAlpha = s.alpha;
+    ctx.fillStyle = '#fff';
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  ctx.font = 'bold 72px "Courier New", monospace';
+  ctx.shadowColor = '#00cfff';
+  ctx.shadowBlur = 30;
+  ctx.fillStyle = '#00cfff';
+  ctx.fillText('STAR DEFENDER KNOCK-OFF', cx, cy - 80);
+
+  ctx.font = 'bold 20px "Courier New", monospace';
+  ctx.shadowColor = '#ffffff';
+  ctx.shadowBlur = 8;
+  ctx.fillStyle = '#cccccc';
+  ctx.fillText('Move: MOUSE   |   Shoot: HOLD CLICK   |   Auto missiles: ON', cx, cy);
+
+  ctx.font = 'bold 22px "Courier New", monospace';
+  ctx.shadowColor = '#ffdd00';
+  ctx.shadowBlur = 16;
+  ctx.fillStyle = '#ffdd00';
+  ctx.fillText('CLICK TO START', cx, cy + 70);
+
+  if (highScore > 0) {
+    ctx.font = '16px "Courier New", monospace';
+    ctx.shadowColor = '#00aaff';
+    ctx.shadowBlur = 6;
+    ctx.fillStyle = '#aaaaaa';
+    ctx.fillText(`BEST: ${highScore}`, cx, cy + 120);
+  }
+  ctx.restore();
+}
+
+function drawGameOver() {
+  draw();   // render frozen game scene underneath
+
+  ctx.fillStyle = 'rgba(0,0,0,0.65)';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  const cx = canvas.width / 2, cy = canvas.height / 2;
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  ctx.font = 'bold 64px "Courier New", monospace';
+  ctx.shadowColor = 'red';
+  ctx.shadowBlur = 28;
+  ctx.fillStyle = '#ff2020';
+  ctx.fillText('GAME OVER', cx, cy - 60);
+
+  ctx.font = 'bold 26px "Courier New", monospace';
+  ctx.shadowColor = '#00aaff';
+  ctx.shadowBlur = 10;
+  ctx.fillStyle = '#ffffff';
+  ctx.fillText(`SCORE: ${score}`, cx, cy);
+  ctx.fillText(`HIGH SCORE: ${highScore}`, cx, cy + 42);
+
+  ctx.font = 'bold 18px "Courier New", monospace';
+  ctx.shadowColor = '#ffdd00';
+  ctx.shadowBlur = 12;
+  ctx.fillStyle = '#ffdd00';
+  ctx.fillText('GAME OVER — CLICK TO RESTART', cx, cy + 100);
+
+  ctx.restore();
+}
+
+canvas.addEventListener('click', () => {
+  if (gameState === 'MENU') {
+    gameState = 'PLAYING';
+    resetGame();
+    requestAnimationFrame(loop);
+  } else if (gameState === 'GAMEOVER') {
+    gameState = 'PLAYING';
+    resetGame();
+    requestAnimationFrame(loop);
+  }
+});
+
+function loop() {
+  // Transition to GAMEOVER when the flag is set
+  if (gameOver && gameState === 'PLAYING') {
+    gameState = 'GAMEOVER';
+  }
+
+  switch (gameState) {
+    case 'MENU':
+      // Scroll stars on menu screen
+      for (const s of stars) {
+        s.y += s.speed;
+        if (s.y > canvas.height + 2) { s.y = -2; s.x = Math.random() * canvas.width; }
+      }
+      drawMenu();
+      requestAnimationFrame(loop);
+      break;
+
+    case 'PLAYING':
+      update();
+      draw();
+      requestAnimationFrame(loop);
+      break;
+
+    case 'GAMEOVER':
+      drawGameOver();
+      // No rAF re-schedule — loop stops until click restarts it
+      break;
+  }
+}
+
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
